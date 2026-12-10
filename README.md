@@ -28,16 +28,17 @@ For every selected entry:
 
 1. **Plan.** The agent is asked how it would implement the task: what it would change, what it needs from you, what could go wrong. It is told not to change anything yet. Nothing is written to your file.
 2. **Write decision.** A preview buffer shows the exact drawer text that would be written in Org syntax with syntax highlighting, as a diff against what is there now (added lines green, removed lines red), plus any TODO and tag change. You choose:
-   |Key|Effect                                                    |
-   |---|----------------------------------------------------------|
-   |`y`|Write everything shown                                    |
-   |`e`|Edit the text first (`C-c C-c` accept, `C-c C-k` cancel), then write|
-   |`c`|Chat with the agent to refine the generated content, then decide|
-   |`s`|Write the drawer only, leave TODO and tags alone          |
-   |`n`|Write nothing for this entry                              |
-   |`q`|Write nothing and stop the run                            |
-   The preview buffer is read-only and wraps long lines at word boundaries. Pressing `q` in it quits its window; at the decision prompt `q` also stops the run and closes the preview.
+   
+|Key|Effect                                                              |
+|---|--------------------------------------------------------------------|
+|`y`|Write everything shown                                              |
+|`e`|Edit the text first (`C-c C-c` accept, `C-c C-k` cancel), then write|
+|`c`|Chat with the agent to refine the generated content, then decide    |
+|`s`|Write the drawer only, leave TODO and tags alone                    |
+|`n`|Write nothing for this entry                                        |
+|`q`|Write nothing and stop the run                                      |
 
+   The preview buffer is read-only and wraps long lines at word boundaries. Pressing `q` in it quits its window; at the decision prompt `q` also stops the run and closes the preview.
    With `c`, a `*org-agent chat*` buffer opens a conversation in place of
    the minibuffer. The transcript is read-only; type feedback in the
    editable "Your message" section at the bottom and press `RET` to send
@@ -46,12 +47,12 @@ For every selected entry:
    arrive; when the turn ends the streaming section is replaced by the
    finished reply and the new current content.
 
-   |Key|Effect                                                    |
-   |---|----------------------------------------------------------|
-   |`RET`|Send the message; on an empty message, accept the current content|
-   |`C-c C-c`|Accept the current content as the final result         |
-   |`C-c C-s`|Show the agent shell buffer, to see what the agent is doing |
-   |`C-c C-k` / `C-g`|Cancel the conversation                           |
+|Key              |Effect                                                           |
+|-----------------|-----------------------------------------------------------------|
+|`RET`            |Send the message; on an empty message, accept the current content|
+|`C-c C-c`        |Accept the current content as the final result                   |
+|`C-c C-s`        |Show the agent shell buffer, to see what the agent is doing      |
+|`C-c C-k` / `C-g`|Cancel the conversation                                          |
 
    You can keep sending messages to refine the content further. The
    accepted final reply becomes the drawer content (TODO and tags stay as
