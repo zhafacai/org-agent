@@ -11,8 +11,8 @@ EMACS ?= emacs
 EMACSFLAGS ?= -Q --batch -L .
 TESTS := test/org-agent-tests.el
 
-.PHONY: test
-test:
+.PHONY: check
+check:
 	$(EMACS) $(EMACSFLAGS) -l $(TESTS) -f ert-run-tests-batch-and-exit
 
 .PHONY: clean
