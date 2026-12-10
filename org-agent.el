@@ -19,8 +19,8 @@
 ;; every entry carrying `org-agent-todo-keyword'.  By default all of
 ;; them are processed; with one prefix argument you get a marking
 ;; buffer to choose a subset.  It then starts one background agent-shell
-;; and, for each entry, asks the agent to judge the task and propose
-;; what it would do.  `org-agent-run-at-point' processes just the entry
+;; and, for each entry, asks the agent to plan how it would implement the
+;; task.  `org-agent-run-at-point' processes just the entry
 ;; at point instead.
 ;;
 ;; Every entry then goes through two separate, independent decisions
@@ -30,17 +30,29 @@
 ;;      preview buffer with the exact text that would be written and
 ;;      asks whether to write it.  It also lets you converse with the
 ;;      same agent in a chat buffer to refine the generated content;
-;;      the accepted final reply becomes the Result section and returns
+;;      the accepted final reply becomes the drawer content and returns
 ;;      to this same decision, so nothing is written until you approve it.
-;;   2. Execute decision: for entries the agent considers simple,
-;;      `org-agent-execute-confirm-function' shows what the agent
-;;      would be asked to do and asks whether it may act at all.
+;;   2. Execute decision: `org-agent-execute-confirm-function' shows what
+;;      the agent would be asked to do and asks whether it may act at all.
+;;      Every entry gets this decision; nothing is classified as too
+;;      hard, you simply decline the ones you do not want run.
 ;;
-;; Nothing is written to an Org file unless a confirm function
+;; Nothing is written to an Org buffer unless a confirm function
 ;; returned `apply'.  Failures and timeouts are only reported in the
 ;; log buffer.  The result drawer, the processed tag and the done
 ;; TODO state are written after an execution you approved; they are
-;; not asked about separately.
+;; not asked about separately.  Approved writes leave the buffer
+;; modified and unsaved; `org-agent-save-function' decides whether
+;; they also reach disk.
+;;
+;; A turn that times out or fails is abandoned: its late events are
+;; dropped and the next turn starts from a fresh shell, so a reply can
+;; never be attributed to the wrong entry.
+;;
+;; Planning and refinement turns deny tool calls by default
+;; (`org-agent-plan-permission-function'): the agent works from the entry
+;; in the prompt alone, so it cannot read the Org file and drag other
+;; entries into the conversation.  Only execution turns get tools.
 ;;
 ;; The command works from any buffer; it does not require Org mode.
 ;;
@@ -130,8 +142,24 @@ automatic run use:
   (setq org-agent-permission-function
         #\='agent-shell-permission-allow-always)
 
-Note that this lets the agent read and write files unattended."
+Note that this lets the agent read and write files unattended.  It is
+only used for execution turns; planning and refinement turns use
+`org-agent-plan-permission-function'."
   :type '(choice (const :tag "Ask me (interactive)" nil) function)
+  :group 'org-agent)
+
+(defcustom org-agent-plan-permission-function #'org-agent-deny-tools
+  "Function deciding tool permissions while the agent plans or refines.
+Called with the same alist as `org-agent-permission-function' and must
+return non-nil when it handled the request.
+
+The default denies every tool call, so a plan or a refinement is written
+from the entry in the prompt alone.  Without this the agent reads the
+Org file and drags other entries into the conversation.  Execution turns
+are unaffected and still use `org-agent-permission-function'.
+
+Set to nil to use `org-agent-permission-function' for those turns too."
+  :type '(choice (const :tag "Same as execution turns" nil) function)
   :group 'org-agent)
 
 (defcustom org-agent-files-function #'org-agenda-files
@@ -192,9 +220,25 @@ Org tags may only contain alphanumerics and `_@#%`, so no hyphens."
   :group 'org-agent)
 
 (defcustom org-agent-result-drawer "ORG_AGENT"
-  "Name of the Org drawer holding suggestions and results.
+  "Name of the Org drawer holding the generated content.
 Set to nil to write results nowhere."
   :type '(choice (const :tag "Disabled" nil) string)
+  :group 'org-agent)
+
+(defcustom org-agent-save-function nil
+  "Function deciding what happens to a buffer after a write, or nil.
+Called with one argument, the Org buffer that was just modified.
+
+When nil (the default) the buffer is left modified and unsaved, so
+nothing reaches disk until you save it yourself.
+
+For an unattended run that writes to disk immediately, use:
+
+  (setq org-agent-save-function #\\='save-buffer)
+
+Note that this saves the whole buffer, including any unrelated edits
+you have pending in it."
+  :type '(choice (const :tag "Leave the buffer unsaved" nil) function)
   :group 'org-agent)
 
 (defcustom org-agent-timeout 600
@@ -222,21 +266,31 @@ and your files."
 
 (defcustom org-agent-execute-confirm-function
   #'org-agent-confirm-execute-default
-  "Function deciding whether the agent may act on a simple entry.
+  "Function deciding whether the agent may act on an entry.
 Called with one argument, a change plist, and must return one of the
 symbols `apply', `skip' or `quit', with the same meaning as in
 `org-agent-write-confirm-function'.
 
 This is a separate decision from writing: an entry may get its
-suggestion written without the agent ever touching anything, and an
-entry may be executed without the suggestion being written first.
-Only called for entries the agent judged simple."
+content written without the agent ever touching anything, and an entry
+may be executed without the content being written first.  Called for
+every entry, right after its write decision."
   :type 'function
   :group 'org-agent)
 
 (defcustom org-agent-preview-buffer-name "*org-agent preview*"
   "Name of the buffer showing a change before it is written."
   :type 'string
+  :group 'org-agent)
+
+(defcustom org-agent-chat-fresh-shell t
+  "Whether each refinement turn starts from a fresh agent shell.
+Some agents drop a second prompt on an existing session without any
+event at all, which leaves the conversation waiting forever.  The
+refinement prompt carries the task, the current content and the
+conversation history, so a fresh shell costs only start-up time.  Set
+to nil to keep refining on the same session."
+  :type 'boolean
   :group 'org-agent)
 
 (defcustom org-agent-chat-buffer-name "*org-agent chat*"
@@ -250,7 +304,8 @@ Only called for entries the agent judged simple."
   :group 'org-agent)
 
 (defcustom org-agent-assessment-prompt
-  "You are triaging a task from an Org file.  Do NOT do the work yet.
+  "You are helping me implement one task from my Org file.  Do NOT
+change anything yet: this turn only produces a plan I can review.
 
 Task: %title%
 File: %file%
@@ -262,27 +317,23 @@ Properties:
 Body:
 %body%
 
-Judge whether this task is simple: something you can complete in one
-short step without design decisions, ambiguity, or risk of damaging
-anything (for example a rename, a small edit, a lookup, a one-line fix).
+Work on this task only; ignore every other entry in the same file.
 
-Answer with exactly two parts:
+Tell me how you would implement it:
+- what you would change, and where (files, commands, edits)
+- anything you need from me before you can start
+- anything that could go wrong
 
-1. A single line, verbatim, one of:
-ORG-AGENT-SIMPLE: yes
-ORG-AGENT-SIMPLE: no
-
-2. Below it, a short suggestion: what you would do, and any caveat.
-If the task is not simple, say what makes it hard and what you would
-need from a human."
-  "Prompt template asking the agent to judge an entry.
+Keep it short: a few plain sentences or a short list, no preamble and
+no verdict line."
+  "Prompt template asking the agent to plan an entry.
 Placeholders: %title%, %body%, %properties%, %file%, %path%."
   :type 'string
   :group 'org-agent)
 
 (defcustom org-agent-execution-prompt
-  "Carry out the following task from an Org file.  You already judged it
-simple; the user confirmed.  Do the work now, then report what you did.
+  "Carry out the following task from my Org file.  I read your plan and
+approved it, so implement it now and report what you did.
 
 Task: %title%
 File: %file%
@@ -294,20 +345,23 @@ Properties:
 Body:
 %body%
 
-Your earlier suggestion:
+Your plan:
 %suggestion%
 
-Do not modify the Org file itself; report the outcome instead, in a few
-plain sentences.  If you find the task is not actually simple, stop and
-say so instead of guessing."
-  "Prompt template asking the agent to handle an entry.
+Work on this task only; ignore every other entry in the same file.
+
+Do not modify this Org file; report the outcome instead, in a few plain
+sentences: what you changed, where, and anything I still need to do.  If
+the plan does not hold up once you look at the real files, stop and tell
+me what you need instead of guessing."
+  "Prompt template asking the agent to implement an entry.
 Placeholders: %title%, %body%, %properties%, %file%, %path%,
 %suggestion%."
   :type 'string
   :group 'org-agent)
 
 (defcustom org-agent-refine-prompt
-  "You are refining a suggestion you wrote for an Org task.
+  "You are revising what you wrote for a task from my Org file.
 
 Task: %title%
 File: %file%
@@ -319,32 +373,44 @@ Properties:
 Body:
 %body%
 
-Current suggestion:
+Current text:
 %current%
 
-The user reviewed your suggestion and gave the feedback below.  Write
-a revised suggestion that takes the feedback into account.  Output only
-the revised suggestion text, with no preamble, explanation, or
-machine-readable verdict line.
+Earlier in this conversation:
+%history%
 
-User feedback:
+Work on this task only; ignore every other entry in the same file.
+
+I reviewed it and gave the feedback below.  Write the revised text,
+taking the feedback into account.  Output only the revised text, with no
+preamble, explanation or verdict line.
+
+My feedback:
 %feedback%"
   "Prompt template asking the agent to revise its generated content.
 Used by the chat/refine option of the write decision.  Placeholders:
 %title%, %body%, %properties%, %file%, %path%, %current% (the current
-generated text) and %feedback% (the user's message).  The final reply
-is written as the Result section once you accept the conversation;
-nothing is written until the write decision approves it."
+generated text), %history% (earlier exchanges, or \"(none)\") and
+%feedback% (the user's message).  The final reply becomes the drawer
+content once you accept the conversation; nothing is written until the
+write decision approves it."
   :type 'string
   :group 'org-agent)
 
-(defcustom org-agent-simple-regexp
-  "ORG-AGENT-SIMPLE:[ \t]*\\(yes\\|no\\)"
-  "Regexp matching the agent's simplicity verdict.
-The first capture group must be \"yes\" or \"no\".  When the regexp
-does not match, org-agent treats the entry as not simple, which only
-means the execute decision is never offered for it."
-  :type 'string
+(defcustom org-agent-response-check-delay 3
+  "Seconds to wait after sending before checking the prompt was kept.
+agent-shell sends prompts without a failure callback, so a prompt the
+agent rejects produces no event at all.  After this delay org-agent
+checks whether the request is still tracked and fails the turn when it
+is gone with no reply.  Set to nil to disable the check."
+  :type '(choice (const :tag "Disabled" nil) number)
+  :group 'org-agent)
+
+(defcustom org-agent-debug nil
+  "When non-nil, log every agent-shell event and turn state change.
+Use it when a run seems stuck: the log then shows which events arrived
+and what the run was waiting for."
+  :type 'boolean
   :group 'org-agent)
 
 (defcustom org-agent-notify-function #'message
@@ -360,16 +426,8 @@ Called with one string argument.  Set to nil to stay quiet."
 
 ;;;; Faces
 
-(defface org-agent-verdict-simple '((t :inherit success))
-  "Face for a simple verdict in the log buffer."
-  :group 'org-agent)
-
-(defface org-agent-verdict-hard '((t :inherit warning))
-  "Face for a not-simple verdict in the log buffer."
-  :group 'org-agent)
-
-(defface org-agent-entry-title '((t :inherit bold))
-  "Face for entry titles in the log buffer."
+(defface org-agent-marked '((t :inherit success))
+  "Face for marked entries in the selection buffer."
   :group 'org-agent)
 
 ;;;; Run state
@@ -386,13 +444,26 @@ Called with one string argument.  Set to nil to stay quiet."
   (phase nil)
   (timer nil)
   (current nil)
-  (suggestion nil)
-  (simple-p nil)
+  (content nil)
   (aborted nil)
   (started-p nil)
   ;; Callback for the active refinement conversation, called with each
   ;; agent's reply text or nil on failure/timeout.
-  (refine-callback nil))
+  (refine-callback nil)
+  ;; Callback for the active refinement conversation, called with every
+  ;; streamed chunk so the reply can be shown while it arrives.
+  (refine-stream-callback nil)
+  ;; Bumped for every shell subscription, so events from a shell that
+  ;; was replaced can never reach the run.
+  (generation 0)
+  ;; Non-nil while a turn has been sent and not yet finished.
+  (inflight nil)
+  ;; Non-nil when the turn in flight was abandoned (timeout, error,
+  ;; cancelled conversation).  Its events are dropped, and the next
+  ;; send starts from a fresh shell.
+  (stale nil)
+  ;; Prompt waiting for a freshly started shell to initialize.
+  (pending-prompt nil))
 
 (defvar org-agent--run nil
   "The active run, or nil.  Only one run at a time.")
@@ -409,8 +480,14 @@ normally nil, meaning every collected entry is processed.  Set by
 ;;;; Logging
 
 (defun org-agent--log-buffer ()
-  "Return the log buffer, creating it when needed."
-  (get-buffer-create org-agent-log-buffer-name))
+  "Return the log buffer, creating it when needed.
+The buffer is read-only; `org-agent--log' writes through
+`inhibit-read-only'."
+  (let ((buffer (get-buffer-create org-agent-log-buffer-name)))
+    (with-current-buffer buffer
+      (unless (eq major-mode 'special-mode)
+        (special-mode))
+      buffer)))
 
 (defun org-agent--log (format &rest args)
   "Append a line to the log buffer and echo it."
@@ -421,6 +498,11 @@ normally nil, meaning every collected entry is processed.  Set by
         (goto-char (point-max))
         (insert (format-time-string "%H:%M:%S ") line "\n")))
     (message "org-agent: %s" line)))
+
+(defun org-agent--debug (format &rest args)
+  "Log a debug line when `org-agent-debug' is non-nil."
+  (when org-agent-debug
+    (apply #'org-agent--log (concat "[debug] " format) args)))
 
 ;;;###autoload
 (defun org-agent-log ()
@@ -570,25 +652,13 @@ specific placeholders such as %current% and %feedback%."
           extra-replacements)))
     (seq-reduce
      (lambda (string cell)
+       ;; LITERAL is non-nil, so the replacement is inserted verbatim and
+       ;; backslashes in it must not be escaped.
        (replace-regexp-in-string (regexp-quote (car cell))
-                                 (replace-regexp-in-string "\\\\" "\\\\\\\\"
-                                                           (cdr cell))
+                                 (or (cdr cell) "")
                                  string t t))
      replacements
      template)))
-
-(defun org-agent--simple-verdict (text)
-  "Return non-nil when TEXT says the task is simple.
-Returns nil when the verdict is missing or negative."
-  (when (string-match org-agent-simple-regexp text)
-    (equal (downcase (match-string 1 text)) "yes")))
-
-(defun org-agent--clean-suggestion (text)
-  "Return TEXT without the machine-readable verdict line."
-  (string-trim
-   (replace-regexp-in-string
-    (concat "^[ \t]*" org-agent-simple-regexp "[ \t]*\n?")
-    "" text)))
 
 ;;;; Result write-back
 
@@ -711,15 +781,19 @@ Only `org-agent--apply' calls this."
 
 ;;;; Changes
 
-(cl-defun org-agent--make-change (entry &key suggestion result prompt
+(defconst org-agent--section-name "Result"
+  "Heading of the single section written into the result drawer.
+The agent's suggestion, the outcome of an execution and an accepted
+refinement are all the same thing: the content of this one section.")
+
+(cl-defun org-agent--make-change (entry &key text prompt
                                         (processed-p nil) todo)
   "Return a change plist describing what could be written for ENTRY.
 
 Keys:
   :entry       entry data alist
-  :suggestion  agent suggestion text, or nil
-  :result      agent result text, or nil
-  :sections    drawer sections derived from :suggestion and :result
+  :text        generated content for the drawer, or nil
+  :sections    drawer sections derived from :text
   :processed-p non-nil to add `org-agent-processed-tag'
   :todo        TODO keyword to set, or nil
   :prompt      prompt that would be sent for an execution, or nil
@@ -728,28 +802,57 @@ A change is inert: it describes writes, it does not perform them.
 Only `org-agent--apply' turns a change into file modifications, and
 only after a confirm function returned `apply'."
   (list :entry entry
-        :suggestion suggestion
-        :result result
-        :sections (list (cons "Suggestion" suggestion)
-                        (cons "Result" result))
+        :text text
+        :sections (list (cons org-agent--section-name text))
         :processed-p processed-p
         :todo todo
         :prompt prompt))
 
 (defun org-agent--apply (change &optional sections-only-p)
-  "Write CHANGE to the Org file.
-This is the only function in org-agent that modifies an Org file, and
+  "Write CHANGE to the Org buffer.
+This is the only function in org-agent that modifies an Org buffer, and
 it is only ever called after a confirm function returned `apply'.
 
 When SECTIONS-ONLY-P is non-nil only the drawer is written; the
-processed tag and the TODO state are left alone."
+processed tag and the TODO state are left alone.
+
+The buffer is left modified; `org-agent-save-function' decides whether
+it is also written to disk."
   (let* ((entry (map-elt change :entry))
          (sections (map-elt change :sections)))
     (org-agent--write-drawer entry org-agent-result-drawer sections)
     (unless sections-only-p
       (when (map-elt change :processed-p)
         (org-agent--mark-processed entry))
-      (org-agent--set-todo entry (map-elt change :todo)))))
+      (org-agent--set-todo entry (map-elt change :todo)))
+    (org-agent--maybe-save entry)))
+
+(defun org-agent--maybe-save (entry)
+  "Hand ENTRY's buffer to `org-agent-save-function', when it is set."
+  (when org-agent-save-function
+    (let ((marker (map-elt entry :marker)))
+      (when (and (markerp marker) (marker-buffer marker))
+        (with-current-buffer (marker-buffer marker)
+          (condition-case err
+              (funcall org-agent-save-function (current-buffer))
+            (error
+             (org-agent--log "save failed for %s: %s"
+                             (buffer-name) (error-message-string err)))))))))
+
+(defun org-agent--apply-safely (change &optional sections-only-p)
+  "Apply CHANGE, logging instead of signaling on failure.
+Returns non-nil when the write succeeded.  A write that fails (a
+read-only buffer, an invalid TODO keyword, a marker that is gone)
+leaves the run going instead of stalling it."
+  (condition-case err
+      (progn
+        (org-agent--apply change sections-only-p)
+        t)
+    (error
+     (org-agent--log "write failed for \"%s\": %s"
+                     (map-elt (map-elt change :entry) :title)
+                     (error-message-string err))
+     nil)))
 
 (defun org-agent--diff-status (old new)
   "Return a list of (STATUS . LINE) comparing OLD and NEW text.
@@ -929,23 +1032,15 @@ with \\`C-c C-k'."
         (setq buffer-read-only t)))))
 
 (defun org-agent--edit-change (change)
-  "Return CHANGE with its section texts edited, or nil when cancelled."
-  (catch 'org-agent-edit-cancelled
-    (let (sections)
-      (dolist (section (map-elt change :sections))
-        (if (null (cdr section))
-            (push section sections)
-          (let ((edited (org-agent--edit-text (cdr section))))
-            (unless edited
-              (throw 'org-agent-edit-cancelled nil))
-            (push (cons (car section) edited) sections))))
-      (let* ((sections (nreverse sections))
-             (suggestion (cdr (assoc "Suggestion" sections)))
-             (result (cdr (assoc "Result" sections))))
+  "Return CHANGE with its generated content edited, or nil when cancelled.
+A change with no content yet is returned unchanged."
+  (let ((text (map-elt change :text)))
+    (if (null text)
+        change
+      (when-let* ((edited (org-agent--edit-text text)))
         (list :entry (map-elt change :entry)
-              :suggestion suggestion
-              :result result
-              :sections sections
+              :text edited
+              :sections (list (cons org-agent--section-name edited))
               :processed-p (map-elt change :processed-p)
               :todo (map-elt change :todo)
               :prompt (map-elt change :prompt))))))
@@ -954,6 +1049,10 @@ with \\`C-c C-k'."
 
 (defvar-local org-agent--chat-input-marker nil
   "Marker at the start of the editable message area of a chat buffer.")
+
+(defvar-local org-agent--chat-stream-marker nil
+  "Marker where streamed reply chunks are appended, or nil.
+Non-nil only while a turn is pending in the current chat buffer.")
 
 (defvar-local org-agent--chat-change nil
   "Change being refined in the current chat buffer.")
@@ -991,34 +1090,37 @@ ENTRY is the entry data alist, CURRENT the current generated text and
 HISTORY a list of (USER-MESSAGE . AGENT-REPLY) exchanges, oldest first.
 When INPUT is non-nil it becomes the composer text; otherwise text
 already typed in the composer is preserved.  PENDING is a message
-awaiting a reply; when non-nil it is shown as a waiting turn."
-  (let ((composer (or input (with-current-buffer buffer
-                              (org-agent--chat-input-text))))
-        (title (or (map-elt entry :title) ""))
-        (file (or (map-elt entry :file) "")))
+awaiting a reply; when non-nil it is shown as a waiting turn, followed
+by an empty streaming section the reply chunks are appended to."
+  (let* ((composer (or input (with-current-buffer buffer
+                               (org-agent--chat-input-text))))
+         (title (or (map-elt entry :title) ""))
+         (file (or (map-elt entry :file) ""))
+         (head (concat (format "* org-agent refinement: %s\n\n" title)
+                       (format "File: %s\n\n" file)
+                       (mapconcat
+                        (lambda (exchange)
+                          (concat "** You\n\n" (car exchange)
+                                  "\n\n** Agent\n\n"
+                                  (or (cdr exchange) "") "\n\n"))
+                        history "")
+                       (if pending
+                           (concat "** You (waiting)\n\n" pending
+                                   "\n\n** Agent (streaming)\n\n")
+                         "")))
+         (tail (concat "** Current content\n\n"
+                       (or current "") "\n\n"
+                       "** Your message\n\n"
+                       "RET send, C-c C-c accept, C-c C-k cancel\n\n")))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (unless (eq major-mode 'org-agent-chat-mode)
           (org-agent-chat-mode))
         (erase-buffer)
-        (insert
-         (propertize
-          (concat (format "* org-agent refinement: %s\n\n" title)
-                  (format "File: %s\n\n" file)
-                  (mapconcat
-                   (lambda (exchange)
-                     (concat "** You\n\n" (car exchange)
-                             "\n\n** Agent\n\n"
-                             (or (cdr exchange) "") "\n\n"))
-                   history "")
-                  (if pending
-                      (concat "** You (waiting)\n\n" pending "\n\n")
-                    "")
-                  "** Current content\n\n"
-                  (or current "") "\n\n"
-                  "** Your message\n\n"
-                  "RET send, C-c C-c accept, C-c C-k cancel\n\n")
-          'read-only t))
+        (insert (propertize head 'read-only t))
+        (setq org-agent--chat-stream-marker
+              (and pending (point-marker)))
+        (insert (propertize tail 'read-only t))
         ;; Keep the final newline writable so the composer after it can
         ;; accept input; only the transcript above it is read-only.
         (put-text-property (1- (point)) (point) 'read-only nil)
@@ -1029,12 +1131,31 @@ awaiting a reply; when non-nil it is shown as a waiting turn."
         (goto-char (point-max))
         (font-lock-flush)))))
 
+(defun org-agent--chat-on-chunk (buffer chunk)
+  "Append CHUNK to the streaming reply shown in BUFFER.
+Chunks are inserted at the streaming marker, so the composer below
+keeps whatever the user is typing."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and org-agent--chat-pending
+                 (markerp org-agent--chat-stream-marker)
+                 (marker-buffer org-agent--chat-stream-marker))
+        (let ((inhibit-read-only t)
+              (marker org-agent--chat-stream-marker))
+          (save-excursion
+            (goto-char marker)
+            (insert chunk)
+            (set-marker marker (point))))))))
+
 (defun org-agent--chat-on-reply (buffer run text)
   "Handle refine reply TEXT for the conversation in BUFFER.
 The reply becomes the new current content; the conversation stays open
 so the user can send more messages or accept the result."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
+      (org-agent--debug "chat reply: %s chars, pending %s"
+                        (if text (length text) "nil")
+                        (and org-agent--chat-pending t))
       (when org-agent--chat-pending
         (if (org-agent--run-aborted run)
             (progn
@@ -1053,7 +1174,7 @@ so the user can send more messages or accept the result."
                   (setq org-agent--chat-current text))
               (org-agent--log "refinement failed; keeping previous content"))
             (org-agent--render-chat buffer org-agent--chat-entry current
-                                    (nreverse org-agent--chat-history))
+                                    (reverse org-agent--chat-history))
             (message "org-agent: %s"
                      (if text
                          "refined; RET to send more, C-c C-c to accept"
@@ -1065,7 +1186,12 @@ An empty message accepts the current content, as in the previous
 minibuffer-based flow.  While waiting for a reply, sending again is
 ignored; you may still accept or cancel."
   (interactive)
+  ;; Read the conversation state before rendering: rendering may re-enter
+  ;; the major mode, which resets buffer-local state.
   (let ((run org-agent--chat-run)
+        (entry org-agent--chat-entry)
+        (current org-agent--chat-current)
+        (history (reverse org-agent--chat-history))
         (feedback (string-trim (org-agent--chat-input-text))))
     (cond
      ((not (and run (not (org-agent--run-aborted run))))
@@ -1077,16 +1203,43 @@ ignored; you may still accept or cancel."
      (t
       (setq org-agent--chat-pending-feedback feedback
             org-agent--chat-pending t)
-      (org-agent--render-chat (current-buffer) org-agent--chat-entry
-                              org-agent--chat-current
-                              (nreverse org-agent--chat-history) "" feedback)
+      (org-agent--render-chat (current-buffer) entry current history ""
+                              feedback)
       (setf (org-agent--run-phase run) 'refine)
+      (org-agent--debug "chat send: %d chars of feedback, %d chars of content, stale %s"
+                        (length feedback) (length current)
+                        (org-agent--run-stale run))
+      ;; Some agents drop a follow-up prompt on an existing session
+      ;; silently; a fresh shell makes every refinement turn a first
+      ;; prompt, and the prompt carries the history it needs.
+      (when org-agent-chat-fresh-shell
+        (setf (org-agent--run-stale run) t))
       (org-agent--send
        run
-       (org-agent--expand org-agent-refine-prompt org-agent--chat-entry nil
-                          (list (cons "%current%" org-agent--chat-current)
-                                (cons "%feedback%" feedback))))
+       (org-agent--expand
+        org-agent-refine-prompt entry nil
+        (list (cons "%current%" current)
+              (cons "%feedback%" feedback)
+              (cons "%history%"
+                    (if history
+                        (mapconcat
+                         (lambda (exchange)
+                           (format "You: %s\nAgent: %s"
+                                   (car exchange) (or (cdr exchange) "")))
+                         history "\n\n")
+                      "  (none)")))))
       (message "org-agent: sent; waiting for the agent...")))))
+
+(defun org-agent-chat-show-shell ()
+  "Display the agent shell buffer, to see what the agent is doing.
+Useful while a reply is pending: the shell shows whether the agent is
+still working or waiting for a permission prompt."
+  (interactive)
+  (let ((shell (and org-agent--chat-run
+                    (org-agent--run-shell org-agent--chat-run))))
+    (if (buffer-live-p shell)
+        (pop-to-buffer shell)
+      (user-error "org-agent: no agent shell to show"))))
 
 (defun org-agent-chat-accept ()
   "Accept the current content as the result and finish the conversation."
@@ -1104,23 +1257,26 @@ ignored; you may still accept or cancel."
 
 (defun org-agent-chat-finish ()
   "Return from the chat's recursive edit and restore the run's phase.
-A reply still in flight is consumed without acting on it, so it cannot
-be mistaken for the assessment or execution turn that resumes next."
+A reply still in flight is abandoned: its events are dropped and the
+next turn starts from a fresh shell, so it can never be mistaken for
+the assessment or execution turn that resumes next."
   (interactive)
   (let ((run org-agent--chat-run)
         (callback org-agent--chat-callback)
         (saved-phase org-agent--chat-saved-phase)
         (pending org-agent--chat-pending))
     (when run
-      (cond
-       ((and pending (eq (org-agent--run-refine-callback run) callback))
-        (setf (org-agent--run-refine-callback run)
-              (lambda (_text)
-                (setf (org-agent--run-refine-callback run) nil
-                      (org-agent--run-phase run) saved-phase))))
-       ((eq (org-agent--run-refine-callback run) callback)
+      (when (eq (org-agent--run-refine-callback run) callback)
         (setf (org-agent--run-refine-callback run) nil
-              (org-agent--run-phase run) saved-phase))))
+              (org-agent--run-refine-stream-callback run) nil))
+      (when pending
+        (org-agent--cancel-timer run)
+        (setf (org-agent--run-inflight run) nil
+              (org-agent--run-stale run) t))
+      ;; Only restore what this conversation replaced: a turn started
+      ;; after it must keep its own phase.
+      (when (eq (org-agent--run-phase run) 'refine)
+        (setf (org-agent--run-phase run) saved-phase)))
     (exit-recursive-edit)))
 
 (defvar org-agent-chat-mode-map
@@ -1129,6 +1285,7 @@ be mistaken for the assessment or execution turn that resumes next."
     (define-key map (kbd "RET") #'org-agent-chat-send)
     (define-key map (kbd "C-c C-c") #'org-agent-chat-accept)
     (define-key map (kbd "C-c C-k") #'org-agent-chat-cancel)
+    (define-key map (kbd "C-c C-s") #'org-agent-chat-show-shell)
     (define-key map (kbd "C-g") #'org-agent-chat-cancel)
     map)
   "Keymap for `org-agent-chat-mode'.")
@@ -1136,53 +1293,49 @@ be mistaken for the assessment or execution turn that resumes next."
 (define-derived-mode org-agent-chat-mode org-mode "Org-Agent Chat"
   "Major mode for the org-agent refinement conversation.
 The transcript is read-only Org text; the final \"Your message\"
-section is editable.  \\[org-agent-chat-send] sends a message,
+section is editable.  While a reply is pending, its chunks are appended
+to an \"Agent (streaming)\" section as they arrive.
+\\[org-agent-chat-send] sends a message,
 \\[org-agent-chat-accept] accepts the current content as the result,
-and \\[org-agent-chat-cancel] cancels without changing anything.
+\\[org-agent-chat-show-shell] shows what the agent is doing, and
+\\[org-agent-chat-cancel] cancels without changing anything.
 Long lines wrap at word boundaries."
   (font-lock-mode 1)
   (setq-local truncate-lines nil)
   (setq-local word-wrap t))
 
 (defun org-agent--refine-apply (change current)
-  "Return CHANGE with CURRENT written as its Result section.
-The Suggestion section and every other change key are preserved, so
-the TODO and tag changes stay exactly as previewed.  A Result section
-is added when CHANGE does not have one yet."
-  (let* ((sections (map-elt change :sections))
-         (sections (if (assoc "Result" sections)
-                       (mapcar (lambda (section)
-                                 (if (equal (car section) "Result")
-                                     (cons "Result" current)
-                                   section))
-                               sections)
-                     (append sections (list (cons "Result" current))))))
-    (list :entry (map-elt change :entry)
-          :suggestion (cdr (assoc "Suggestion" sections))
-          :result current
-          :sections sections
-          :processed-p (map-elt change :processed-p)
-          :todo (map-elt change :todo)
-          :prompt (map-elt change :prompt))))
+  "Return CHANGE with CURRENT as its generated content.
+Every other change key is preserved, so the TODO and tag changes stay
+exactly as previewed."
+  (list :entry (map-elt change :entry)
+        :text current
+        :sections (list (cons org-agent--section-name current))
+        :processed-p (map-elt change :processed-p)
+        :todo (map-elt change :todo)
+        :prompt (map-elt change :prompt)))
 
 (defun org-agent--refine-change (change)
   "Converse with the agent to refine CHANGE's generated content.
 The conversation happens in `org-agent-chat-buffer-name' instead of
 the minibuffer, and agent turns are asynchronous: Emacs stays
-responsive while the agent replies.  Returns a new change whose Result
-section holds the accepted final reply, or nil when the user cancels
-or the run is aborted.  The returned change is still subject to the
-normal write decision; this function never writes to an Org file."
+responsive while the agent replies, and the reply is streamed into the
+buffer as it arrives.  Returns a new change whose content
+is the accepted final reply, or nil when the user cancels or the run is
+aborted.  The returned change is still subject to the normal write
+decision; this function never writes to an Org file.  The chat buffer
+and its window are closed when the conversation ends."
   (let* ((run org-agent--run)
          (buffer (get-buffer-create org-agent-chat-buffer-name))
-         (sections (map-elt change :sections))
-         (focus (if (cdr (assoc "Result" sections)) "Result" "Suggestion"))
-         (current (or (cdr (assoc focus sections)) ""))
+         (current (or (map-elt change :text) ""))
          (entry (map-elt change :entry))
          (saved-phase (and run (org-agent--run-phase run)))
          (callback (and run
                         (lambda (text)
                           (org-agent--chat-on-reply buffer run text))))
+         (stream-callback (and run
+                               (lambda (chunk)
+                                 (org-agent--chat-on-chunk buffer chunk))))
          (result nil))
     (unless run
       (user-error "org-agent: no active run to refine with"))
@@ -1198,20 +1351,30 @@ normal write decision; this function never writes to an Org file."
             org-agent--chat-pending nil
             org-agent--chat-pending-feedback nil
             org-agent--chat-result nil))
-    (setf (org-agent--run-refine-callback run) callback)
+    (setf (org-agent--run-refine-callback run) callback
+          (org-agent--run-refine-stream-callback run) stream-callback)
     (pop-to-buffer buffer)
     (unwind-protect
         (recursive-edit)
-      (with-current-buffer buffer
+      (when run
         (when (eq (org-agent--run-refine-callback run) callback)
-          (if org-agent--chat-pending
-              (setf (org-agent--run-refine-callback run)
-                    (lambda (_text)
-                      (setf (org-agent--run-refine-callback run) nil
-                            (org-agent--run-phase run) saved-phase)))
-            (setf (org-agent--run-refine-callback run) nil
-                  (org-agent--run-phase run) saved-phase)))
-        (setq result org-agent--chat-result)))
+          (setf (org-agent--run-refine-callback run) nil
+                (org-agent--run-refine-stream-callback run) nil))
+        (when (and (buffer-live-p buffer)
+                   (with-current-buffer buffer org-agent--chat-pending))
+          (org-agent--cancel-timer run)
+          (setf (org-agent--run-inflight run) nil
+                (org-agent--run-stale run) t))
+        (when (eq (org-agent--run-phase run) 'refine)
+          (setf (org-agent--run-phase run) saved-phase)))
+      (when (buffer-live-p buffer)
+        (setq result (with-current-buffer buffer
+                       org-agent--chat-result))
+        ;; The conversation is over: leave no chat window or buffer behind.
+        (let ((window (get-buffer-window buffer t)))
+          (when (window-live-p window)
+            (quit-window nil window)))
+        (kill-buffer buffer)))
     (unless (org-agent--run-aborted run)
       result)))
 
@@ -1302,6 +1465,28 @@ so a broken or careless confirm function can never cause a write."
      ((functionp designator) (funcall designator))
      (t (agent-shell--resolve-config-designator designator)))))
 
+(defun org-agent-deny-tools (permission)
+  "Deny PERMISSION's tool call, so the agent carries on without it.
+Returns nil when the agent offered no way to refuse, which leaves the
+request to agent-shell's interactive prompt."
+  (when-let* ((choice (seq-find
+                       (lambda (option)
+                         (member (map-elt option :kind)
+                                 '("reject_once" "reject_always")))
+                       (map-elt permission :options))))
+    (funcall (map-elt permission :respond) (map-elt choice :option-id))
+    t))
+
+(defun org-agent--permission-responder (run)
+  "Return the permission responder for RUN's current phase.
+Planning and refinement turns use `org-agent-plan-permission-function';
+execution turns use `org-agent-permission-function'.  Nil means the
+request falls through to agent-shell's interactive prompt."
+  (if (memq (org-agent--run-phase run) '(assess refine))
+      (or org-agent-plan-permission-function
+          org-agent-permission-function)
+    org-agent-permission-function))
+
 (defun org-agent--send-prompt (prompt)
   "Send PROMPT to the current agent shell buffer."
   (if (fboundp 'agent-shell--send-command)
@@ -1328,13 +1513,51 @@ so a broken or careless confirm function can never cause a write."
       (setf (org-agent--run-shell run) shell)
       (with-current-buffer shell
         (setq-local agent-shell-permission-responder-function
-                    org-agent-permission-function))
-      (setf (org-agent--run-subscription run)
-            (agent-shell-subscribe-to
-             :shell-buffer shell
-             :on-event (lambda (event) (org-agent--on-event run event))))
+                    (lambda (permission)
+                      (let ((responder (org-agent--permission-responder run)))
+                        (and responder (funcall responder permission))))))
+      ;; Tag the subscription with a generation, so events from a shell
+      ;; that is replaced later can never reach the run.
+      (let ((generation (cl-incf (org-agent--run-generation run))))
+        (setf (org-agent--run-subscription run)
+              (agent-shell-subscribe-to
+               :shell-buffer shell
+               :on-event (lambda (event)
+                           (when (eq generation
+                                     (org-agent--run-generation run))
+                             (org-agent--on-event run event))))))
       (org-agent--log "started shell %s in %s" (buffer-name shell) directory)
       shell)))
+
+(defun org-agent--shell-ready-p (run)
+  "Return non-nil when RUN's shell exists and is initialized."
+  (let ((shell (org-agent--run-shell run)))
+    (and (buffer-live-p shell)
+         (ignore-errors
+           (agent-shell-initialized-p :shell-buffer shell)))))
+
+(defun org-agent--restart-shell (run)
+  "Replace RUN's shell with a fresh one and return non-nil on success.
+A turn still in flight on the old shell is abandoned: its subscription
+is removed and its events are ignored."
+  (org-agent--cancel-timer run)
+  (when-let* ((subscription (org-agent--run-subscription run)))
+    (ignore-errors (agent-shell-unsubscribe :subscription subscription))
+    (setf (org-agent--run-subscription run) nil))
+  (let ((old (org-agent--run-shell run)))
+    (when (buffer-live-p old)
+      (ignore-errors (kill-buffer old)))
+    (setf (org-agent--run-shell run) nil))
+  (cl-incf (org-agent--run-generation run))
+  (setf (org-agent--run-stale run) nil
+        (org-agent--run-inflight run) nil)
+  (org-agent--log "restarting agent shell")
+  (condition-case err
+      (and (org-agent--start-shell run) t)
+    (error
+     (org-agent--log "could not restart agent shell: %s"
+                     (error-message-string err))
+     nil)))
 
 (defun org-agent--cancel-timer (run)
   "Cancel the pending turn timer of RUN."
@@ -1352,69 +1575,222 @@ so a broken or careless confirm function can never cause a write."
                         run (format "timed out after %s seconds"
                                     org-agent-timeout))))))
 
+(defun org-agent--active-requests (run)
+  "Return the ACP requests RUN's shell still has in flight, or nil.
+Nil means the shell is gone or agent-shell does not track them, so a
+caller can tell \"unknown\" from \"none\"."
+  (let ((shell (org-agent--run-shell run)))
+    (when (buffer-live-p shell)
+      (ignore-errors
+        (with-current-buffer shell
+          (when (assq :active-requests agent-shell--state)
+            (map-elt agent-shell--state :active-requests)))))))
+
+(defun org-agent--check-prompt (run request)
+  "Fail RUN's turn when the agent dropped REQUEST without answering.
+agent-shell sends prompts without a failure callback, so a rejected
+prompt produces no event at all: no chunks, no `turn-complete', no
+`error'.  A request that is no longer tracked while nothing came back
+is the only signal that it happened."
+  (when (and (org-agent--run-inflight run)
+             (not (org-agent--run-stale run))
+             (null (org-agent--run-text run)))
+    (let ((active (org-agent--active-requests run)))
+      (org-agent--debug "prompt check: %s requests tracked, ours %s"
+                        (if active (length active) "unknown")
+                        (cond ((null request) "unknown")
+                              ((memq request active) "tracked")
+                              (t "gone")))
+      (when (and active
+                 (if request (not (memq request active)) (null active)))
+        (org-agent--turn-failed
+         run "the agent dropped the prompt without answering; see the shell buffer")))))
+
+(defun org-agent--send-now (run prompt)
+  "Send PROMPT on RUN's current shell."
+  (let ((shell (org-agent--run-shell run)))
+    (if (buffer-live-p shell)
+        (let ((before (org-agent--active-requests run)))
+          (setf (org-agent--run-text run) nil
+                (org-agent--run-inflight run) t)
+          (org-agent--arm-timer run)
+          (org-agent--debug "sending %d chars in phase %s to %s"
+                            (length prompt) (org-agent--run-phase run)
+                            (buffer-name shell))
+          (with-current-buffer shell
+            (org-agent--send-prompt prompt))
+          (when org-agent-response-check-delay
+            ;; The request agent-shell just added is ours; remembering it
+            ;; lets the check tell "dropped" from "still tracked".
+            (let ((ours (seq-find (lambda (request)
+                                    (not (memq request before)))
+                                  (org-agent--active-requests run))))
+              (run-at-time org-agent-response-check-delay nil
+                           #'org-agent--check-prompt run ours))))
+      (org-agent--log "run stopped: shell buffer is gone")
+      (org-agent--finish run))))
+
+(defun org-agent--flush-pending (run)
+  "Send the prompt deferred for RUN, if any."
+  (when-let* ((prompt (org-agent--run-pending-prompt run)))
+    (setf (org-agent--run-pending-prompt run) nil)
+    (org-agent--debug "flushing deferred prompt")
+    (org-agent--send-now run prompt)))
+
+(defun org-agent--poll-shell-ready (run)
+  "Flush RUN's deferred prompt as soon as its shell is ready.
+Init events flush it too; polling covers a shell that finished
+initializing before the run subscribed to it."
+  (unless (org-agent--run-aborted run)
+    (when (org-agent--shell-ready-p run)
+      (org-agent--flush-pending run))
+    (when (org-agent--run-pending-prompt run)
+      (run-at-time 0.2 nil #'org-agent--poll-shell-ready run))))
+
 (defun org-agent--send (run prompt)
-  "Send PROMPT as a new turn for RUN."
-  (setf (org-agent--run-text run) nil)
-  (org-agent--arm-timer run)
-  (with-current-buffer (org-agent--run-shell run)
-    (org-agent--send-prompt prompt)))
+  "Send PROMPT as a new turn for RUN.
+When the previous turn was abandoned, its shell is replaced first, so
+late events from that turn can never be attributed to this one.  A
+prompt deferred until the fresh shell is ready counts as in flight, so
+a shell that never initializes fails the turn instead of waiting
+forever."
+  (if (org-agent--run-stale run)
+      (if (org-agent--restart-shell run)
+          (progn
+            (setf (org-agent--run-pending-prompt run) prompt
+                  (org-agent--run-inflight run) t)
+            (org-agent--arm-timer run)
+            (org-agent--debug "prompt deferred until the new shell is ready")
+            (org-agent--poll-shell-ready run))
+        (org-agent--log "run stopped: no usable agent shell")
+        (org-agent--finish run))
+    (org-agent--send-now run prompt)))
 
 (defun org-agent--on-event (run event)
-  "Dispatch agent-shell EVENT for RUN."
+  "Dispatch agent-shell EVENT for RUN.
+A handler error never stalls the run: a turn still in flight is failed,
+anything else stops the run with a log line."
+  (condition-case err
+      (org-agent--dispatch-event run event)
+    (error
+     (org-agent--log "event handler failed: %s" (error-message-string err))
+     (ignore-errors
+       (cond
+        ((org-agent--run-aborted run) nil)
+        ((org-agent--run-inflight run)
+         (org-agent--turn-failed
+          run (format "handler error: %s" (error-message-string err))))
+        (t
+         (org-agent--log "run stopped after a handler error")
+         (org-agent--finish run)))))))
+
+(defun org-agent--dispatch-event (run event)
+  "Apply one agent-shell EVENT to RUN."
   (let ((name (map-elt event :event))
         (data (map-elt event :data)))
-    (pcase name
-      ('agent-message-chunk
-       (when-let* ((chunk (map-elt data :text-chunk)))
-         (push chunk (org-agent--run-text run))))
-      ('turn-complete
-       (org-agent--turn-finished run))
-      ('error
-       (org-agent--turn-failed
-        run (format "%s (code %s)"
-                    (or (map-elt data :message) "agent error")
-                    (or (map-elt data :code) "?"))))
-      ('permission-request
-       (unless org-agent-permission-function
-         (org-agent--log "permission requested; approve it in %s"
-                         (buffer-name (org-agent--run-shell run)))))
-      ((or 'init-finished 'prompt-ready)
-       (org-agent--maybe-begin run))
-      ('clean-up
-       (org-agent--turn-failed run "shell buffer was killed")))))
+    (org-agent--debug "event %s (phase %s inflight %s stale %s deferred %s)"
+                      name (org-agent--run-phase run)
+                      (org-agent--run-inflight run)
+                      (org-agent--run-stale run)
+                      (and (org-agent--run-pending-prompt run) t))
+    (cond
+     ;; An abandoned turn may still be streaming: none of its events may
+     ;; touch a later entry or refinement.
+     ((org-agent--run-stale run)
+      (org-agent--debug "dropping %s: the turn was abandoned" name))
+     ;; Nothing has been sent yet while a prompt is deferred, so these
+     ;; events cannot belong to the turn we are waiting for.
+     ((and (org-agent--run-pending-prompt run)
+           (memq name '(agent-message-chunk turn-complete error)))
+      (org-agent--debug "dropping %s: the prompt is not sent yet" name))
+     (t
+      (pcase name
+        ('agent-message-chunk
+         (when (org-agent--run-inflight run)
+           (when-let* ((chunk (map-elt data :text-chunk)))
+             (push chunk (org-agent--run-text run))
+             (when-let* ((callback (org-agent--run-refine-stream-callback run)))
+               (funcall callback chunk)))))
+        ('turn-complete (org-agent--turn-finished run))
+        ('error
+         (org-agent--turn-failed
+          run (format "%s (code %s)"
+                      (or (map-elt data :message) "agent error")
+                      (or (map-elt data :code) "?"))))
+        ('permission-request
+         (unless (org-agent--permission-responder run)
+           ;; Without a responder the prompt lives in the shell buffer and
+           ;; blocks the turn until it is answered, so it must be visible.
+           (let ((shell (org-agent--run-shell run)))
+             (org-agent--log "permission requested; answer it in %s"
+                             (buffer-name shell))
+             (when (and (buffer-live-p shell)
+                        (not (get-buffer-window shell t)))
+               (pop-to-buffer shell)))))
+        ((or 'init-finished 'prompt-ready)
+         (org-agent--flush-pending run)
+         (org-agent--maybe-begin run))
+        ('clean-up
+         (org-agent--log "shell buffer was killed; stopping run")
+         (org-agent--finish run))
+        (_ nil))))))
 
 (defun org-agent--turn-text (run)
-  "Return the accumulated agent text for RUN."
-  (apply #'concat (nreverse (org-agent--run-text run))))
+  "Return the accumulated agent text for RUN.
+Non-destructive: the chunk list may be read again by logging."
+  (apply #'concat (reverse (org-agent--run-text run))))
 
 (defun org-agent--turn-finished (run)
-  "Handle a completed turn for RUN."
+  "Handle a completed turn for RUN.
+Events arriving without a turn in flight are stale and dropped."
   (org-agent--cancel-timer run)
-  (unless (org-agent--run-aborted run)
+  (cond
+   ((org-agent--run-aborted run)
+    (org-agent--debug "turn finished after the run ended; ignored"))
+   ((org-agent--run-stale run)
+    (org-agent--debug "turn finished for an abandoned turn; ignored"))
+   ((not (org-agent--run-inflight run))
+    (org-agent--debug "turn finished without a turn in flight; ignored"))
+   (t
+    (setf (org-agent--run-inflight run) nil)
+    (org-agent--debug "turn finished in phase %s with %d chars"
+                      (org-agent--run-phase run)
+                      (length (org-agent--turn-text run)))
     (pcase (org-agent--run-phase run)
       ('assess (org-agent--after-assessment run (org-agent--turn-text run)))
       ('execute (org-agent--after-execution run (org-agent--turn-text run)))
       ('refine
+       ;; The callback belongs to the whole conversation, not to one
+       ;; turn: keeping it installed lets every later message get its
+       ;; reply.  Duplicate events are already filtered out above.
        (when-let* ((callback (org-agent--run-refine-callback run)))
-         (setf (org-agent--run-refine-callback run) nil)
          (funcall callback (org-agent--turn-text run))))
-      (_ nil))))
+      (_ nil)))))
 
 (defun org-agent--turn-failed (run reason)
   "Handle a failed turn for RUN because of REASON.
 Nothing is written to the Org file: a failure is reported in the log
-buffer.  A failed assess/execute turn moves the run on; a failed refine
-turn is delivered to its callback so the refinement can be cancelled."
+buffer.  The turn is abandoned, so its late events are dropped and the
+next turn starts from a fresh shell.  A failed assess/execute turn
+moves the run on; a failed refine turn is delivered to its callback so
+the conversation can keep its previous content."
   (org-agent--cancel-timer run)
   (unless (org-agent--run-aborted run)
-    (if (eq (org-agent--run-phase run) 'refine)
-        (progn
-          (org-agent--log "refine turn failed: %s" reason)
-          (when-let* ((callback (org-agent--run-refine-callback run)))
-            (setf (org-agent--run-refine-callback run) nil)
-            (funcall callback nil)))
-      (org-agent--log "turn failed: %s (nothing written)" reason)
-      (org-agent--advance run))))
+    (if (not (org-agent--run-inflight run))
+        (org-agent--log "ignoring stale failure: %s" reason)
+      (setf (org-agent--run-inflight run) nil
+            (org-agent--run-pending-prompt run) nil
+            (org-agent--run-stale run) t)
+      (org-agent--debug "turn abandoned in phase %s: %s"
+                        (org-agent--run-phase run) reason)
+      (if (eq (org-agent--run-phase run) 'refine)
+          (progn
+            (org-agent--log "refine turn failed: %s" reason)
+            ;; Keep the callback installed: the conversation goes on.
+            (when-let* ((callback (org-agent--run-refine-callback run)))
+              (funcall callback nil)))
+        (org-agent--log "turn failed: %s (nothing written)" reason)
+        (org-agent--advance run)))))
 
 ;;;; Phases
 
@@ -1431,22 +1807,28 @@ turn is delivered to its callback so the refinement can be cancelled."
 
 (defun org-agent--process-next (run)
   "Assess the next entry of RUN, or finish the run."
-  (if (or (org-agent--run-aborted run)
-          (>= (org-agent--run-index run)
-              (length (org-agent--run-entries run))))
-      (org-agent--finish run)
-    (let* ((entry (nth (org-agent--run-index run) (org-agent--run-entries run)))
-           (buffer (marker-buffer (map-elt entry :marker))))
-      (unless buffer
-        (cl-incf (org-agent--run-index run))
-        (org-agent--process-next run))
-      (setf (org-agent--run-current run) entry
-            (org-agent--run-phase run) 'assess
-            (org-agent--run-suggestion run) nil
-            (org-agent--run-simple-p run) nil)
-      (org-agent--log "assessing \"%s\"" (map-elt entry :title))
-      (org-agent--send run (org-agent--expand org-agent-assessment-prompt
-                                              entry)))))
+  (cond
+   ((or (org-agent--run-aborted run)
+        (>= (org-agent--run-index run)
+            (length (org-agent--run-entries run))))
+    (org-agent--finish run))
+   (t
+    (let* ((entry (nth (org-agent--run-index run)
+                       (org-agent--run-entries run)))
+           (marker (map-elt entry :marker))
+           (buffer (and (markerp marker) (marker-buffer marker))))
+      (if (null buffer)
+          (progn
+            (org-agent--log "skipping \"%s\": its buffer is gone"
+                            (map-elt entry :title))
+            (cl-incf (org-agent--run-index run))
+            (org-agent--process-next run))
+        (setf (org-agent--run-current run) entry
+              (org-agent--run-phase run) 'assess
+              (org-agent--run-content run) nil)
+        (org-agent--log "planning \"%s\"" (map-elt entry :title))
+        (org-agent--send run (org-agent--expand org-agent-assessment-prompt
+                                                entry)))))))
 
 (defun org-agent--decide-write (run change)
   "Ask for a write decision on CHANGE and apply it only when approved.
@@ -1459,55 +1841,48 @@ Returns the decision, one of `apply', `apply-sections', `skip' or
          (final (cdr answer)))
     (pcase decision
       ('apply
-       (org-agent--apply final)
-       (org-agent--log "wrote drawer for \"%s\""
-                       (map-elt (map-elt final :entry) :title)))
+       (when (org-agent--apply-safely final)
+         (org-agent--log "wrote drawer for \"%s\""
+                         (map-elt (map-elt final :entry) :title))))
       ('apply-sections
-       (org-agent--apply final t)
-       (org-agent--log "wrote drawer only for \"%s\""
-                       (map-elt (map-elt final :entry) :title)))
+       (when (org-agent--apply-safely final t)
+         (org-agent--log "wrote drawer only for \"%s\""
+                         (map-elt (map-elt final :entry) :title))))
       ('skip
        (org-agent--log "nothing written for \"%s\""
                        (map-elt (map-elt change :entry) :title)))
       ('quit
        (org-agent--log "run stopped by user")
        (org-agent--finish run)))
-    ;; Carry an edited suggestion forward, so a later execution and the
-    ;; result write-back use the text the user actually approved.
-    (when (map-elt final :suggestion)
-      (setf (org-agent--run-suggestion run) (map-elt final :suggestion)))
+    ;; Carry the approved content forward, so a later execution uses the
+    ;; text the user actually approved.
+    (when (map-elt final :text)
+      (setf (org-agent--run-content run) (map-elt final :text)))
     decision))
 
 (defun org-agent--after-assessment (run text)
   "Handle assessment TEXT for the current entry of RUN.
-The agent has only produced a proposal; nothing is written until the
-write decision approves it."
+The agent has only produced a plan; nothing is written and nothing is
+done until you approve it."
   (let* ((entry (org-agent--run-current run))
-         (simple (org-agent--simple-verdict text))
-         (suggestion (org-agent--clean-suggestion text))
-         (change (org-agent--make-change entry :suggestion suggestion)))
-    (setf (org-agent--run-simple-p run) simple
-          (org-agent--run-suggestion run) suggestion)
-    (org-agent--log "%s \"%s\""
-                    (if simple "simple" "not simple")
-                    (map-elt entry :title))
+         (content (string-trim text))
+         (change (org-agent--make-change entry :text content)))
+    (setf (org-agent--run-content run) content)
+    (org-agent--debug "plan reply %d chars" (length content))
+    (org-agent--log "plan ready for \"%s\"" (map-elt entry :title))
     (org-agent--decide-write run change)
     (unless (org-agent--run-aborted run)
-      (if simple
-          (org-agent--confirm-and-execute run)
-        (org-agent--advance run)))))
+      (org-agent--confirm-and-execute run))))
 
 (defun org-agent--confirm-and-execute (run)
   "Ask whether the agent may act on the current entry of RUN.
 This is a separate decision from writing: nothing is written here, and
 declining leaves the file untouched."
   (let* ((entry (org-agent--run-current run))
-         (suggestion (org-agent--run-suggestion run))
+         (content (org-agent--run-content run))
          (prompt (org-agent--expand org-agent-execution-prompt
-                                    entry suggestion))
-         (change (org-agent--make-change entry
-                                         :suggestion suggestion
-                                         :prompt prompt))
+                                    entry content))
+         (change (org-agent--make-change entry :text content :prompt prompt))
          (answer (org-agent--decide org-agent-execute-confirm-function
                                     change 'execute))
          (decision (car answer)))
@@ -1526,16 +1901,15 @@ declining leaves the file untouched."
 
 (defun org-agent--after-execution (run text)
   "Handle execution TEXT for the current entry of RUN.
-The result is a proposal like any other: it is written only after the
-write decision approves it.  The processed tag and the done TODO state
-ride along with that approved write and are not asked about again."
+The outcome replaces the suggestion as the entry's content: it is
+written only after the write decision approves it.  The processed tag
+and the done TODO state ride along with that approved write and are not
+asked about again."
   (let* ((entry (org-agent--run-current run))
-         (change (org-agent--make-change
-                  entry
-                  :suggestion (org-agent--run-suggestion run)
-                  :result (string-trim text)
-                  :processed-p t
-                  :todo org-agent-done-keyword))
+         (change (org-agent--make-change entry
+                                         :text (string-trim text)
+                                         :processed-p t
+                                         :todo org-agent-done-keyword))
          (decision (org-agent--decide-write run change)))
     (unless (eq decision 'quit)
       (org-agent--log "done \"%s\"" (map-elt entry :title))
@@ -1550,9 +1924,17 @@ ride along with that approved write and are not asked about again."
   (org-agent--process-next run))
 
 (defun org-agent--finish (run)
-  "Finish RUN and clean up."
+  "Finish RUN and clean up.
+An open refinement conversation is told the run is over, so it stops
+waiting instead of hanging on a reply that will never arrive."
   (org-agent--cancel-timer run)
-  (setf (org-agent--run-aborted run) t)
+  (setf (org-agent--run-aborted run) t
+        (org-agent--run-inflight run) nil
+        (org-agent--run-pending-prompt run) nil
+        (org-agent--run-refine-stream-callback run) nil)
+  (when-let* ((callback (org-agent--run-refine-callback run)))
+    (setf (org-agent--run-refine-callback run) nil)
+    (ignore-errors (funcall callback nil)))
   (when (org-agent--run-subscription run)
     (ignore-errors
       (agent-shell-unsubscribe
@@ -1593,7 +1975,7 @@ ride along with that approved write and are not asked about again."
     (erase-buffer)
     (insert "* org-agent: select entries\n\n")
     (insert "  m mark  u unmark  SPC toggle  a toggle all  "
-            "C-c C-c confirm  q abort\n\n")
+            "RET confirm  q abort\n\n")
     (cl-loop for entry in org-agent--select-entries
              for i from 0
              for marked = (memq i org-agent--select-marked)
@@ -1611,7 +1993,7 @@ ride along with that approved write and are not asked about again."
                (insert (propertize line
                                    'org-agent--select-index i
                                    'face (if marked
-                                             'org-agent-verdict-simple
+                                             'org-agent-marked
                                            'default)))))
     (goto-char (point-min))
     (when index
@@ -1725,6 +2107,7 @@ entries are marked."
     (define-key map (kbd "u") #'org-agent-select-unmark)
     (define-key map (kbd "SPC") #'org-agent-select-toggle-and-next)
     (define-key map (kbd "a") #'org-agent-select-toggle-mark-all)
+    (define-key map (kbd "RET") #'org-agent-select-confirm)
     (define-key map (kbd "C-c C-c") #'org-agent-select-confirm)
     (define-key map (kbd "q") #'org-agent-select-abort)
     (define-key map (kbd "C-g") #'org-agent-select-abort)
@@ -1739,7 +2122,8 @@ Each line lists one entry: its file, TODO keyword, title and tags.
 \\[org-agent-select-unmark] unmarks it; with an active region both act on
 every entry in the region.  \\[org-agent-select-toggle-and-next] toggles
 one entry and moves on, \\[org-agent-select-toggle-mark-all] toggles all
-marks, \\[org-agent-select-confirm] confirms the marked entries and
+marks, \\[org-agent-select-confirm] (bound to RET and \\`C-c C-c')
+confirms the marked entries and
 \\[org-agent-select-abort] aborts the selection."
   (setq-local truncate-lines t))
 

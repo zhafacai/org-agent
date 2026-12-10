@@ -12,21 +12,21 @@ in the scanned files. By default all of them are processed. With `C-u`
 every entry (file, TODO, title, tags) and lets you mark the ones to
 process.
 
-|Key|Effect                                                    |
-|---|----------------------------------------------------------|
-|`m`|Mark the entry at point, or all entries in the active region |
-|`u`|Unmark the entry at point, or all entries in the active region |
-|`SPC`|Toggle the mark and move to the next one                 |
-|`a`|Toggle all marks: mark all, or clear all if all are marked |
-|`C-c C-c`|Process the marked entries                            |
-|`q` / `C-g`|Abort without processing anything                   |
+|Key                 |Effect                                                        |
+|--------------------|--------------------------------------------------------------|
+|`m`                 |Mark the entry at point, or all entries in the active region  |
+|`u`                 |Unmark the entry at point, or all entries in the active region|
+|`SPC`               |Toggle the mark and move to the next one                      |
+|`a`                 |Toggle all marks: mark all, or clear all if all are marked    |
+|`RET` (or `C-c C-c`)|Process the marked entries                                    |
+|`q` / `C-g`         |Abort without processing anything                             |
 
 `org-agent-run-at-point` skips the scan and the selection buffer: from an
 Org buffer it processes only the entry at point, whatever its TODO state.
 
 For every selected entry:
 
-1. **Assess.** The agent is asked to judge the task and write a suggestion. It is told not to do the work. Nothing is written to your file.
+1. **Plan.** The agent is asked how it would implement the task: what it would change, what it needs from you, what could go wrong. It is told not to change anything yet. Nothing is written to your file.
 2. **Write decision.** A preview buffer shows the exact drawer text that would be written in Org syntax with syntax highlighting, as a diff against what is there now (added lines green, removed lines red), plus any TODO and tag change. You choose:
    |Key|Effect                                                    |
    |---|----------------------------------------------------------|
@@ -41,36 +41,41 @@ For every selected entry:
    With `c`, a `*org-agent chat*` buffer opens a conversation in place of
    the minibuffer. The transcript is read-only; type feedback in the
    editable "Your message" section at the bottom and press `RET` to send
-   it to the same agent (which keeps the entry context). Replies appear
-   in the buffer as they arrive — Emacs stays responsive while the agent
-   works.
+   it to the agent. The reply is streamed into an "Agent (streaming)"
+   section chunk by chunk while the agent works, so you can watch it
+   arrive; when the turn ends the streaming section is replaced by the
+   finished reply and the new current content.
 
    |Key|Effect                                                    |
    |---|----------------------------------------------------------|
    |`RET`|Send the message; on an empty message, accept the current content|
    |`C-c C-c`|Accept the current content as the final result         |
+   |`C-c C-s`|Show the agent shell buffer, to see what the agent is doing |
    |`C-c C-k` / `C-g`|Cancel the conversation                           |
 
    You can keep sending messages to refine the content further. The
-   accepted final reply is written as the **Result** section (the
-   Suggestion, TODO and tags stay as previewed). The change returns to
-   the preview, where you can chat again, edit, write, or decline.
-   Nothing is written to the Org file until you approve it at this same
-   decision.
-3. **Execute decision.** Only for entries the agent judged simple. A preview shows the exact prompt that would be sent. You choose `y` (let it act), `n` (do not act) or `q` (stop the run). Declining leaves the file untouched.
-4. **Result write decision.** After an approved execution, the result goes through the same write preview as step 2. The `agent_done` tag and the `AIDO` state are applied along with that approved write; they are not asked about separately.
+   accepted final reply becomes the drawer content (TODO and tags stay as
+   previewed). The change returns to the preview, where you can chat
+   again, edit, write, or decline. Nothing is written to the Org file
+   until you approve it at this same decision.
+3. **Execute decision.** Every entry gets this decision — nothing is classified as too hard, you simply decline the ones you do not want run. A preview shows the exact prompt that would be sent. You choose `y` (let it act), `n` (do not act) or `q` (stop the run). Declining leaves the file untouched.
+4. **Result write decision.** After an approved execution, the outcome replaces the drawer content and goes through the same write preview as step 2. The `agent_done` tag and the `AIDO` state are applied along with that approved write; they are not asked about separately.
 
-Failures and timeouts are reported in `*org-agent*` only. Nothing is written for them.
+The drawer holds one section, `Result`: the agent's plan, the outcome of an execution and an accepted refinement are all the same thing, so there is only one piece of content per entry.
+
+Failures and timeouts are reported in `*org-agent*` only. Nothing is written for them. A turn that times out or fails is abandoned: its late events are dropped and the next turn starts from a fresh shell, so a reply can never be attributed to the wrong entry. If the shell buffer is killed, the run stops.
+
+Approved writes modify the Org **buffer** and leave it unsaved, so nothing reaches disk until you save it yourself. Set `org-agent-save-function` to `#'save-buffer` for an unattended run that writes to disk immediately.
 
 ## Commands
 
-|Command                 |Description                                                                                                                        |
-|------------------------|-----------------------------------------------------------------------------------------------------------------------------------|
-|`org-agent-run`         |Process matching entries in the files returned by `org-agent-files-function`. `C-u` selects which entries; `C-u C-u` picks an agent first.|
-|`org-agent-select-entries`|Interactive marking buffer used by `C-u org-agent-run` to choose a subset of collected entries.                                   |
-|`org-agent-run-at-point`|Process only the Org entry at point (from an Org buffer), ignoring the TODO keyword and file scan.                                    |
-|`org-agent-abort`       |Stop the active run.                                                                                                                   |
-|`org-agent-log`         |Show the `*org-agent*` progress buffer.                                                                                                |
+|Command                   |Description                                                                                                                               |
+|--------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
+|`org-agent-run`           |Process matching entries in the files returned by `org-agent-files-function`. `C-u` selects which entries; `C-u C-u` picks an agent first.|
+|`org-agent-select-entries`|Interactive marking buffer used by `C-u org-agent-run` to choose a subset of collected entries.                                           |
+|`org-agent-run-at-point`  |Process only the Org entry at point (from an Org buffer), ignoring the TODO keyword and file scan.                                        |
+|`org-agent-abort`         |Stop the active run.                                                                                                                      |
+|`org-agent-log`           |Show the `*org-agent*` progress buffer.                                                                                                   |
 
 One run at a time, processed sequentially.
 
@@ -103,10 +108,17 @@ One run at a time, processed sequentially.
   ;; function returning one.
   (org-agent-agent-config nil)
 
-  ;; Tool permission policy for the background shell.  nil asks for every tool
-  ;; call.  #'agent-shell-permission-allow-always runs unattended, letting the
-  ;; agent read and write your files.
+  ;; Tool permission policy for execution turns.  nil asks for every tool
+  ;; call: the prompt blocks the turn, so org-agent pops the shell buffer to
+  ;; let you answer it.  #'agent-shell-permission-allow-always runs
+  ;; unattended, letting the agent read and write your files.
   (org-agent-permission-function nil)
+
+  ;; Tool permission policy for planning and chat turns.  The default denies
+  ;; every tool call, so a plan or a refinement is written from the entry in
+  ;; the prompt alone; otherwise the agent reads the Org file and drags other
+  ;; entries into the conversation.  nil uses org-agent-permission-function.
+  (org-agent-plan-permission-function #'org-agent-deny-tools)
 
   ;; Called with a change plist; must return 'apply, 'apply-sections, 'skip or
   ;; 'quit.  Anything else counts as 'skip, so a broken confirm function can
@@ -126,11 +138,30 @@ One run at a time, processed sequentially.
   ;; later runs.  nil disables both.  Org tags cannot contain hyphens.
   (org-agent-processed-tag "agent_done")
 
-  ;; Org drawer holding suggestions and results.  nil disables write-back.
+  ;; Org drawer holding the generated content.  nil disables write-back.
   (org-agent-result-drawer "ORG_AGENT")
+
+  ;; Called with the Org buffer after an approved write.  nil leaves the
+  ;; buffer modified and unsaved; #'save-buffer writes it to disk at once.
+  (org-agent-save-function nil)
 
   ;; Called with a message string when a run finishes.  nil stays quiet.
   (org-agent-notify-function #'message)
+
+  ;; Log every agent-shell event and turn state change to *org-agent*.
+  ;; Turn this on when a run seems stuck to see what it is waiting for.
+  (org-agent-debug nil)
+
+  ;; Seconds after sending before checking the agent kept the prompt.
+  ;; agent-shell reports no failure for a rejected prompt, so this turns
+  ;; a silent hang into a failed turn.  nil disables the check.
+  (org-agent-response-check-delay 3)
+
+  ;; Start a fresh agent shell for every refinement turn.  Some agents
+  ;; drop a follow-up prompt on an existing session silently; the refine
+  ;; prompt carries the task, content and history, so this only costs
+  ;; start-up time.  nil keeps refining on the same session.
+  (org-agent-chat-fresh-shell t)
 
   ;; Name of the progress buffer.
   (org-agent-log-buffer-name "*org-agent*")
@@ -168,12 +199,12 @@ One run at a time, processed sequentially.
   ;; org-agent-assessment-prompt and org-agent-execution-prompt accept the
   ;; placeholders %title% %body% %properties% %file% %path% %suggestion%.
   ;; org-agent-refine-prompt is used by the `c` chat option and additionally
-  ;; accepts %current% (the current generated text) and %feedback% (the
-  ;; user's message).  The accepted final reply becomes the Result section
-  ;; you review again before deciding to write.
-  ;; Keep the "ORG-AGENT-SIMPLE: yes|no" line when editing them: when
-  ;; org-agent-simple-regexp does not match, the entry counts as not simple and
-  ;; the execute decision is never offered for it.
+  ;; accepts %current% (the current generated text), %history% (earlier
+  ;; exchanges) and %feedback% (the user's message).  The accepted final
+  ;; reply becomes the drawer content you review again before deciding to
+  ;; write.
+  ;; The prompts ask for a plan and then for the implementation; there is no
+  ;; "simple or not" verdict to keep when editing them.
   ;; (setq org-todo-keywords
   ;;       '((sequence "WISH" "TODO" "|" "AIDO" "DONE" "CANCELED")))
   )
